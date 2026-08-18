@@ -272,8 +272,14 @@ export const SCROLL_REARM_DELAY = 200;
 // scroll to the top once and read everything — we must scroll up in steps and
 // harvest each window, accumulating turns by a stable key.
 
-/** Pause after each upward scroll step before harvesting the newly-mounted window (ms) */
+/** Initial wait after pinning the newest virtualized window (ms). */
 export const SCROLL_ACCUMULATE_POLL_INTERVAL = 400;
+
+/** Maximum time to wait for a virtualized window to render after scrolling (ms). */
+export const SCROLL_ACCUMULATE_SETTLE_TIMEOUT = 1000;
+
+/** Quiet period used to let a batch of virtualized DOM mutations finish (ms). */
+export const SCROLL_ACCUMULATE_SETTLE_QUIET_PERIOD = 50;
 
 /** Fraction of the container's clientHeight to scroll up per step; <1 keeps
  *  windows overlapping so no virtualized turn slips between two harvests. */
