@@ -12,6 +12,8 @@ import {
   SCROLL_STABILITY_THRESHOLD,
   SCROLL_REARM_DELAY,
   SCROLL_ACCUMULATE_POLL_INTERVAL,
+  SCROLL_ACCUMULATE_SETTLE_TIMEOUT,
+  SCROLL_ACCUMULATE_SETTLE_QUIET_PERIOD,
   SCROLL_ACCUMULATE_STEP_FACTOR,
   SCROLL_ACCUMULATE_MIN_STEP,
   DEFAULT_SCROLL_IDLE_TIMEOUT_SEC,
@@ -57,8 +59,9 @@ export function resolveScrollDeadlines(settings: {
  * A pass keeps running while it is still making progress — callers reset
  * `lastProgressTime` on every iteration that progresses, so a genuinely long
  * conversation is never cut off mid-scroll. What counts as progress is
- * engine-specific: newly-loaded elements for Gemini's infinite-scroller, a new
- * turn *or* upward scroll movement for the virtualized engine (ADR-024).
+ * engine-specific: newly-loaded elements for Gemini's infinite-scroller, or a
+ * newly-harvested turn, settled DOM window, or single-row traversal for the
+ * virtualized engine (ADR-024).
  *
  * Returns null while the pass may continue; otherwise which deadline was
  * crossed **first**.
@@ -192,6 +195,55 @@ function delay(ms: number): Promise<void> {
 }
 
 /**
+ * Wait for a virtualized list to finish rendering after a scroll.
+ *
+ * A fixed delay can sample the old window while the browser is still applying
+ * the scroll-triggered React update. The next scroll can then evict that
+ * window before it is ever harvested. Observe the actual scroll container and
+ * harvest only after its mutations have been quiet briefly. The bounded
+ * fallback is important for a tall turn whose DOM does not change while the
+ * viewport moves, and for test/non-browser containers without MutationObserver.
+ *
+ * @returns true when at least one DOM mutation was observed, false on fallback
+ */
+async function waitForVirtualizedDomSettlement(container: HTMLElement): Promise<boolean> {
+  if (typeof MutationObserver === 'undefined') {
+    await delay(SCROLL_ACCUMULATE_SETTLE_TIMEOUT);
+    return false;
+  }
+
+  return new Promise(resolve => {
+    let observedMutation = false;
+    let quietTimer: ReturnType<typeof setTimeout> | undefined;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let observer: MutationObserver | undefined;
+    let finished = false;
+
+    const finish = (): void => {
+      if (finished) return;
+      finished = true;
+      if (quietTimer !== undefined) clearTimeout(quietTimer);
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+      observer?.disconnect();
+      resolve(observedMutation);
+    };
+
+    observer = new MutationObserver(() => {
+      observedMutation = true;
+      if (quietTimer !== undefined) clearTimeout(quietTimer);
+      quietTimer = setTimeout(finish, SCROLL_ACCUMULATE_SETTLE_QUIET_PERIOD);
+    });
+    observer.observe(container, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+    });
+    timeoutTimer = setTimeout(finish, SCROLL_ACCUMULATE_SETTLE_TIMEOUT);
+  });
+}
+
+/**
  * Count elements matching the given selector in the document
  */
 function countElements(selector: string): number {
@@ -316,6 +368,11 @@ export interface HarvestEntry<T> {
    * merge (issues #352, #353).
    */
   order?: number;
+}
+
+interface WindowProgress {
+  grew: boolean;
+  mountedCount: number;
 }
 
 /** Result of accumulating a virtualized conversation via scrolling. */
@@ -467,11 +524,12 @@ export async function accumulateWhileScrolling<T>(
     Math.floor(container.clientHeight * SCROLL_ACCUMULATE_STEP_FACTOR)
   );
 
-  const { iterations, stopReason } = await scrollUpUntilStable(container, step, deadlines, () => {
-    const before = acc.size;
-    acc.ingest();
-    return acc.size > before;
-  });
+  const { iterations, stopReason } = await scrollUpUntilStable(
+    container,
+    step,
+    deadlines,
+    () => acc.ingest()
+  );
 
   logScrollStop(stopReason, acc.size, 'turns', iterations, Date.now() - passStart, deadlines);
   return {
@@ -486,7 +544,7 @@ export async function accumulateWhileScrolling<T>(
 
 /** Turns accumulated across windows: de-duplicated by key, ordered once at the end. */
 function createAccumulator<T>(harvest: () => HarvestEntry<T>[]): {
-  ingest: () => void;
+  ingest: () => WindowProgress;
   toItems: () => T[];
   readonly size: number;
 } {
@@ -496,6 +554,7 @@ function createAccumulator<T>(harvest: () => HarvestEntry<T>[]): {
 
   return {
     ingest: () => {
+      const before = content.size;
       const window = harvest();
       for (const entry of window) {
         content.set(entry.key, entry.value); // last write wins → freshest content
@@ -505,6 +564,10 @@ function createAccumulator<T>(harvest: () => HarvestEntry<T>[]): {
         order,
         window.map(e => e.key)
       );
+      return {
+        grew: content.size > before,
+        mountedCount: window.length,
+      };
     },
     toItems: () => resolveOrder(order, orderIndex).map(key => content.get(key) as T),
     get size() {
@@ -538,31 +601,35 @@ async function seedAtBottom(container: HTMLElement, ingest: () => void): Promise
  * Stability is only counted once already at the top, so a mid-scroll window that
  * happens to mount nothing new doesn't end accumulation prematurely.
  *
- * **Progress is a new turn OR upward scroll movement** (issue #365). A turn
- * taller than the viewport mounts as a single row that stays mounted while the
- * engine crawls up through it, so by construction it surfaces no new key — and
- * a turn taller than `SCROLL_IDLE_TIMEOUT / poll × step` would abort the whole
- * pass if only new turns counted. Measured on live Claude (1440×900): step is
- * 511px and the idle window is 37 iterations, so the limit was 18,907px, while
- * a ~1000-line code block renders ~22,160px tall (14px font, 22.75px
- * line-height) — reliably fatal. Counting movement is safe because upward travel
- * is monotonically decreasing and therefore finite: once the top is reached (or
- * the scroller stops responding) movement ceases and the idle deadline resumes
- * its original job of detecting a genuinely stuck scroll.
+ * **Progress is a new turn, an observed DOM window update, or upward movement
+ * through a single mounted row** (issue #365). A turn taller than the viewport
+ * mounts as a single row that stays mounted while the engine crawls up through
+ * it, so by construction it surfaces no new key — and a turn taller than
+ * `SCROLL_IDLE_TIMEOUT / poll × step` would abort the whole pass if only new
+ * turns counted. Measured on live Claude (1440×900): step is 511px and the idle
+ * window is 37 iterations, so the limit was 18,907px, while a ~1000-line code
+ * block renders ~22,160px tall (14px font, 22.75px line-height) — reliably fatal.
  *
- * This widened definition is deliberately NOT shared with
+ * A normal multi-turn window that stays unchanged is not progress even if
+ * scrollTop moves: treating that movement as progress can walk all the way to
+ * the top while the virtualized renderer has skipped the intermediate window.
+ * The single-row exception preserves traversal through a viewport-dwarfing
+ * turn, while a frozen normal window still reaches the idle deadline.
+ *
+ * This settlement-aware definition is deliberately NOT shared with
  * {@link ensureAllElementsLoaded}: that engine re-arms by jumping to
  * `scrollHeight` and back to 0 every iteration, so "the position moved" is
  * always true there and would disable its idle deadline entirely (ADR-024).
  *
- * @param onWindow Ingest the freshly-mounted window; return true if it grew the
- *   accumulated set. Invoked once per iteration after each scroll settles.
+ * @param onWindow Ingest the freshly-mounted window and report whether it grew
+ *   the accumulation plus how many rows are mounted. Invoked once per iteration
+ *   after the DOM settlement wait.
  */
 async function scrollUpUntilStable(
   container: HTMLElement,
   step: number,
   deadlines: ScrollDeadlines,
-  onWindow: () => boolean
+  onWindow: () => WindowProgress
 ): Promise<{ iterations: number; stopReason: ScrollStopReason }> {
   let stable = 0;
   let iterations = 0;
@@ -575,19 +642,22 @@ async function scrollUpUntilStable(
 
     const before = container.scrollTop;
     const wasAtTop = before <= 0;
+    const settlement = waitForVirtualizedDomSettlement(container);
     container.scrollTop = Math.max(0, before - step);
-    await delay(SCROLL_ACCUMULATE_POLL_INTERVAL);
+    const domMutated = await settlement;
 
-    const grew = onWindow();
+    const { grew, mountedCount } = onWindow();
     const moved = before - container.scrollTop;
+    const movementIsProgress = moved > 0 && (domMutated || mountedCount <= 1);
     iterations++;
 
     console.debug(
       `[G2O] Accumulate iteration ${iterations}: scrollTop=${container.scrollTop}, ` +
-        `moved=${moved}, newTurns=${grew}`
+        `moved=${moved}, domMutated=${domMutated}, mountedTurns=${mountedCount}, ` +
+        `movementProgress=${movementIsProgress}, newTurns=${grew}`
     );
 
-    if (grew || moved > 0) {
+    if (grew || movementIsProgress) {
       lastProgressTime = Date.now(); // progress → reset the idle deadline
     }
 

@@ -119,6 +119,66 @@ function createVirtualList(opts: {
 }
 
 /**
+ * Build a virtual list whose renderer debounces scroll updates. This models a
+ * delayed React virtualization pass: if the engine scrolls again before the
+ * delay expires, the intermediate window is replaced rather than mounted.
+ */
+function createDelayedVirtualList(opts: {
+  total: number;
+  windowSize: number;
+  renderDelay: number;
+}): {
+  container: HTMLElement;
+  harvest: () => Array<{ key: string; value: string }>;
+} {
+  const { total, windowSize, renderDelay } = opts;
+  const clientHeight = 900;
+  const maxScroll = 10_000;
+  const maxStart = Math.max(0, total - windowSize);
+  let scrollTop = maxScroll;
+  let mountedStart = maxStart;
+  let renderTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const container = document.createElement('div');
+  const render = (position: number): void => {
+    mountedStart = Math.round((position / maxScroll) * maxStart);
+    container.textContent = Array.from(
+      { length: Math.min(windowSize, total - mountedStart) },
+      (_, i) => `k${mountedStart + i}`
+    ).join(',');
+  };
+  const scheduleRender = (): void => {
+    if (renderTimer !== undefined) clearTimeout(renderTimer);
+    const requestedPosition = scrollTop;
+    renderTimer = setTimeout(() => render(requestedPosition), renderDelay);
+  };
+
+  Object.defineProperty(container, 'scrollTop', {
+    get: () => scrollTop,
+    set: (v: number) => {
+      scrollTop = Math.max(0, Math.min(maxScroll, v));
+      scheduleRender();
+    },
+    configurable: true,
+  });
+  Object.defineProperty(container, 'clientHeight', { get: () => clientHeight, configurable: true });
+  Object.defineProperty(container, 'scrollHeight', {
+    get: () => maxScroll + clientHeight,
+    configurable: true,
+  });
+  render(scrollTop);
+
+  return {
+    container,
+    harvest: () =>
+      Array.from(
+        { length: Math.min(windowSize, total - mountedStart) },
+        (_, i) => ({ key: `k${mountedStart + i}`, value: `v${mountedStart + i}` })
+      ),
+  };
+}
+
+/**
  * Build a list whose bottom `tail` turns NEVER evict (they stay mounted in every
  * window), while the middle evicts as you scroll up — the real Claude behavior
  * behind the #352 ordering scramble. When scrolled near the top the harvested
@@ -351,6 +411,26 @@ describe('accumulateWhileScrolling', () => {
     expect(result.items).toEqual(Array.from({ length: 12 }, (_, i) => `v${i}`));
   });
 
+  it('waits for a delayed virtualized window before scrolling again', async () => {
+    // The renderer replaces a pending window when another scroll arrives. A
+    // fixed 400ms poll therefore keeps harvesting the old window and reaches
+    // the top without ever seeing the middle. Settlement waits for the actual
+    // DOM mutation, so every delayed window is harvested before the next step.
+    const { container, harvest } = createDelayedVirtualList({
+      total: 30,
+      windowSize: 4,
+      renderDelay: 700,
+    });
+
+    const promise = accumulateWhileScrolling(container, harvest);
+    await vi.runAllTimersAsync();
+    const result = await promise;
+
+    expect(result.fullyLoaded).toBe(true);
+    expect(result.itemCount).toBe(30);
+    expect(result.items).toEqual(Array.from({ length: 30 }, (_, i) => `v${i}`));
+  });
+
   it('keeps accumulating past the old fixed 30s wall while progress continues (issue #360)', async () => {
     // A very long conversation: reaching the top takes ~150 scroll iterations,
     // far more than the old 30_000ms / 400ms ≈ 75-iteration wall-clock wall.
@@ -417,8 +497,11 @@ describe('accumulateWhileScrolling', () => {
 
     expect(result.fullyLoaded).toBe(false);
     expect(result.itemCount).toBe(6);
-    // 15_000ms / 400ms ≈ 38 iterations, plus slack — nowhere near the cap.
-    expect(result.iterations).toBeLessThan(45);
+    expect(result.stopReason).toBe('idle-timeout');
+    // 15_000ms / 1_000ms fallback waits ≈ 15 iterations, plus slack —
+    // nowhere near the absolute cap. Movement alone is not progress for a
+    // frozen multi-turn window.
+    expect(result.iterations).toBeLessThan(25);
   });
 
   it('stops via the idle deadline (not the absolute cap) when stuck below the top', async () => {
@@ -446,12 +529,11 @@ describe('accumulateWhileScrolling', () => {
 
     expect(result.fullyLoaded).toBe(false);
     expect(result.itemCount).toBe(6);
-    // The scroller still travels 10_900 → 3_000 before pinning, i.e. ~15
-    // iterations of real upward movement, and movement is progress (issue
-    // #365). The idle deadline (~38 iters) then runs from the moment motion
-    // stops, so ~53 iterations total — still nowhere near the absolute cap
-    // (~750): this proves the idle path, not the cap.
-    expect(result.iterations).toBeLessThan(80);
+    // The scroller still travels 10_900 → 3_000, but its frozen multi-turn
+    // window is not progress. The idle deadline therefore ends the pass while
+    // it is still below the top, nowhere near the absolute cap.
+    expect(result.stopReason).toBe('idle-timeout');
+    expect(result.iterations).toBeLessThan(35);
   });
 
   it('captures the newest turn even when Sync starts scrolled up (issue #348)', async () => {
@@ -693,9 +775,10 @@ describe('scroll stop reason', () => {
     await vi.runAllTimersAsync();
     const result = await promise;
 
-    // 2000ms / 400ms poll ≈ 5 iterations, versus ~38 at the 15s default.
+    // The 1_000ms settlement fallback means this deadline allows about two
+    // iterations, versus about fifteen at the 15s default.
     expect(result.stopReason).toBe('idle-timeout');
-    expect(result.iterations).toBeLessThan(10);
+    expect(result.iterations).toBeLessThan(5);
   });
 
   it('falls back to the shipped 15s/300s deadlines when none are supplied', async () => {
@@ -705,8 +788,8 @@ describe('scroll stop reason', () => {
     await vi.runAllTimersAsync();
     const result = await promise;
 
-    // 15_000 / 400 ≈ 38 iterations before the idle deadline fires.
-    expect(result.iterations).toBeGreaterThan(30);
-    expect(result.iterations).toBeLessThan(45);
+    // 15_000 / 1_000 ≈ 15 iterations before the idle deadline fires.
+    expect(result.iterations).toBeGreaterThan(10);
+    expect(result.iterations).toBeLessThan(20);
   });
 });
